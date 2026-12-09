@@ -81,8 +81,8 @@ def format_empty_cache(*, now: datetime | None = None) -> str:
     timestamp = _format_next_update(now)
     return (
         "Сохранённых данных GIPPO пока нет.\n"
-        f"Ближайшее обновление: {timestamp} (Минск).\n"
-        "Данные обновляются ежедневно в 08:00 и 22:00."
+        f"Ближайшее обновление по расписанию: {timestamp} (Минск).\n"
+        "Плановые обновления ежедневно в 08:00 и 22:00."
     )
 
 

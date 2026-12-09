@@ -21,15 +21,15 @@ and updates only that text message; it never contacts GIPPO or requests an SMS.
 Card images are not sent again. Every button from an earlier menu asks
 the user to call `/start` and cannot access its old action.
 
-Cabinet values update at most twice a day: **08:00 and 22:00 in Europe/Minsk**.
-A separate systemd user timer runs the bounded cache-refresh command. Ordinary
+Regular refreshes run at **08:00 and 22:00 in Europe/Minsk**. An hourly systemd
+timer also checks whether a missed SMS needs another attempt. Ordinary
 Telegram requests and `gippo-check` read disk only, including inside those time
 windows. Each message shows the actual successful receipt date and time in Minsk:
 «🕒 Данные получены 30.10.2026 в 22:00 (Минск)», even on the same or following day.
 Failed updates never change that timestamp.
 
-Each scheduled attempt consumes its date/hour slot before provider network I/O.
-Duplicate starts, restarts and failed jobs cannot repeat that slot. The last
+Each scheduled refresh claims its date/hour slot before provider network I/O.
+Only a missed SMS can trigger another attempt for that refresh. The last
 successful snapshot survives restarts and failed updates. During an update or
 SMS wait, the bot continues showing that old snapshot. With an empty cache, it
 shows the next future scheduled update; it never fetches initial data on demand.
@@ -41,7 +41,11 @@ The job reuses protected session cookies. If it needs SMS, it creates one
 challenge and polls only the local receiver every 5 seconds until that challenge
 expires, at most 300 seconds. Receipt of the five-digit code completes that same
 update. Waiting polls do not repeatedly load the cabinet page or send another
-SMS. The latest signed-in profile detection and provider backoff remain intact.
+SMS. If GIPPO confirmed an automatic SMS request and the challenge expires
+without a code, the bot can request one new SMS in the next hourly window on the
+configured number. The retry survives process restarts and stops after the
+first successful refresh. The base SMS cooldown still applies. An unsuccessful
+send, a rejected code or another provider error does not start hourly retries.
 
 The optional owner can confirm an existing challenge in a private chat with
 `/gippo_sms 12345`. The code must contain exactly five ASCII digits. This command
@@ -76,7 +80,8 @@ It cannot start or poll a login. `--json` reports an empty snapshot and the next
 update if no saved status exists. `gippo-check --sms-code` prompts privately only
 while an admitted scheduled cycle is waiting for SMS; it cannot start a cycle.
 `gippo-cache-refresh` is for the timer and admits new work only in the first
-60 seconds after 08:00 or 22:00. Invoking it at other times skips all provider I/O.
+60 seconds of each Minsk hour. Outside the 08:00 and 22:00 slots, it calls GIPPO
+only for an eligible SMS retry.
 Do not pass codes as shell arguments. Do not commit `.env`, session files,
 tokens or card images.
 
@@ -136,7 +141,7 @@ An unavailable receiver prevents the SMS request. Every attempted login
 reserves a cooldown before network I/O; failures increase that delay up to
 24 hours. Pending cookies, code-attempt hashes, and the delay survive a
 restart. Ambiguous network failures never trigger an immediate resend. A
-scheduled cycle never resends automatically when its challenge expires.
+confirmed delivery timeout is retried in a later hourly window.
 Successful authentication clears the accumulated failure backoff and retains
 at most the configured base SMS cooldown (15 minutes by default). Successful
 status refreshes do not extend that deadline. If the saved session is rejected
@@ -237,10 +242,10 @@ unprivileged `apps` user and restarts automatically after transient failures.
 
 Check upcoming updates with `systemctl --user list-timers gippo-cache-refresh.timer`.
 The timer sets `Persistent=false`, `AccuracySec=1s`, and `RandomizedDelaySec=0`.
-It does not refresh on boot, service restart, or timer enablement. A missed slot
-is skipped until the next future scheduled time. The CLI's admission guard is
-authoritative even for a manually started service. The refresh unit has a
-7-minute timeout and no automatic retry; a failure keeps the old cache.
+It does not refresh on boot, service restart, or timer enablement. Missed
+regular slots are skipped. A pending SMS retry can resume in a later hourly
+window. The CLI's admission guard also applies to a manually started service.
+The refresh unit has a 7-minute timeout. A failure keeps the old cache.
 
 Windows uses the conditional project dependency `tzdata` for `ZoneInfo`; Linux
 uses its system IANA timezone database. The schedule uses `Europe/Minsk`, not a

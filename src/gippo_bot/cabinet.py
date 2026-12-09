@@ -45,10 +45,11 @@ class GippoPageError(GippoError):
 class GippoSmsRequired(GippoAuthenticationError):
     """A shared login is waiting for its existing SMS challenge."""
 
-    def __init__(self, *, automatic: bool, expires_at: float) -> None:
+    def __init__(self, *, automatic: bool, expires_at: float, retryable: bool = False) -> None:
         super().__init__("GIPPO login is waiting for the SMS confirmation code")
         self.automatic = automatic
         self.expires_at = expires_at
+        self.retryable = retryable
 
 
 class GippoLoginThrottled(GippoAuthenticationError):
@@ -227,6 +228,23 @@ class GippoClient:
             raise GippoAuthenticationError("The SMS code must contain exactly five digits")
         return self._operate(lambda: self._submit_code(code))
 
+    def retry_sms_login(self) -> CabinetStatus:
+        """Retry a confirmed, expired automatic SMS request for which no code was submitted."""
+        return self._operate(self._retry_sms_login)
+
+    def _retry_sms_login(self) -> CabinetStatus:
+        pending = self._pending
+        if not pending or not self._can_retry_sms() or time.time() < pending["expires_at"]:
+            raise GippoAuthenticationError("There is no expired SMS eligible for a retry")
+        retry_at = pending.get("base_retry_at", self._next_login_at)
+        if time.time() < retry_at:
+            raise GippoLoginThrottled(retry_at)
+        # A confirmed request with no code is a delivery timeout. Preserve the
+        # base cooldown, but do not compound the backoff for that timeout.
+        self._next_login_at = retry_at
+        self._failures = 0
+        return self._fetch_status()
+
     def poll_sms_login(self) -> CabinetStatus:
         """Finish an existing SMS login without ever requesting another SMS.
 
@@ -341,7 +359,8 @@ class GippoClient:
     def _start_sms(self) -> None:
         self._reserve_attempt()
         challenge_id = None
-        expires_at = time.time() + self._sms_ttl
+        requested_at = time.time()
+        expires_at = requested_at + self._sms_ttl
         if self._sms:
             try:
                 challenge = self._sms.create(self._sms_ttl)
@@ -361,6 +380,7 @@ class GippoClient:
         self._pending = {
             "challenge_id": challenge_id,
             "expires_at": expires_at,
+            "base_retry_at": requested_at + self._sms_cooldown,
             "phase": "sending",
             "last_poll_at": 0.0,
             "submitted": [],
@@ -407,6 +427,14 @@ class GippoClient:
         return GippoSmsRequired(
             automatic=bool(self._sms and self._pending["challenge_id"]),
             expires_at=self._pending["expires_at"],
+            retryable=self._can_retry_sms(),
+        )
+
+    def _can_retry_sms(self) -> bool:
+        pending = self._pending
+        return bool(
+            self._sms and pending and pending["challenge_id"]
+            and pending["phase"] == "waiting" and not pending["submitted"]
         )
 
     def _submit_code(self, code: str) -> CabinetStatus:
@@ -578,6 +606,14 @@ class GippoClient:
                 or pending["phase"] not in {"sending", "waiting"}
                 or not isinstance(pending["expires_at"], (int, float))
                 or not math.isfinite(pending["expires_at"])
+                or (
+                    "base_retry_at" in pending
+                    and (
+                        not isinstance(pending["base_retry_at"], (int, float))
+                        or not math.isfinite(pending["base_retry_at"])
+                        or pending["base_retry_at"] < pending["expires_at"]
+                    )
+                )
                 or not isinstance(pending["last_poll_at"], (int, float))
                 or not math.isfinite(pending["last_poll_at"])
                 or not isinstance(pending["submitted"], list)

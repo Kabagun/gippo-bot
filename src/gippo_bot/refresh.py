@@ -1,4 +1,4 @@
-"""Bounded cache refresh invoked by the twice-daily systemd timer."""
+"""Bounded cache refresh invoked by the hourly systemd timer."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from .config import CabinetSettings, SettingsError
 
 
 def main() -> None:
-    """Refresh once within a scheduled window; skip duplicate or late invocations."""
+    """Run a scheduled refresh or an SMS retry when one is due."""
 
     logging.basicConfig(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO

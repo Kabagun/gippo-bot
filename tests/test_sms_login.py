@@ -112,7 +112,8 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def client(
-    server: CabinetServer, path: Path, forwarder: ForwarderServer | None = None
+    server: CabinetServer, path: Path, forwarder: ForwarderServer | None = None,
+    *, cooldown_seconds: int = 900,
 ) -> GippoClient:
     return GippoClient(
         "+375291234567",
@@ -121,6 +122,7 @@ def client(
         transport=httpx.MockTransport(server),
         sms_forwarder_token="consumer-token" if forwarder else "",
         sms_transport=httpx.MockTransport(forwarder) if forwarder else None,
+        sms_cooldown_seconds=cooldown_seconds,
     )
 
 

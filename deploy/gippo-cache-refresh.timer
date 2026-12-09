@@ -1,9 +1,8 @@
 [Unit]
-Description=Refresh GIPPO status at 08:00 and 22:00 Minsk time
+Description=Check for a scheduled GIPPO refresh or SMS retry each hour
 
 [Timer]
-OnCalendar=*-*-* 08:00:00 Europe/Minsk
-OnCalendar=*-*-* 22:00:00 Europe/Minsk
+OnCalendar=*-*-* *:00:00 Europe/Minsk
 AccuracySec=1s
 RandomizedDelaySec=0
 Persistent=false

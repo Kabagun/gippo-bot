@@ -259,8 +259,7 @@ def test_manual_confirmation_outside_cycle_never_creates_provider(tmp_path) -> N
 def test_timer_contract_matches_guard_and_does_not_catch_up() -> None:
     timer = (Path(__file__).parents[1] / "deploy" / "gippo-cache-refresh.timer").read_text()
     assert REFRESH_HOURS == (8, 22) and ADMISSION_SECONDS == 60
-    for hour in REFRESH_HOURS:
-        assert f"OnCalendar=*-*-* {hour:02d}:00:00 {MINSK.key}" in timer
+    assert f"OnCalendar=*-*-* *:00:00 {MINSK.key}" in timer
     assert "Persistent=false" in timer
     assert "AccuracySec=1s" in timer and "RandomizedDelaySec=0" in timer
     assert "OnBootSec" not in timer and "OnStartupSec" not in timer
@@ -294,6 +293,86 @@ def test_full_scheduled_sms_job_uses_one_cabinet_fetch_and_five_digit_code(
     assert saved.read_status().monthly_purchases == Decimal("247.27")
     assert server.sms_requests == server.code_requests == server.personal_requests == 1
     assert forwarder.calls.count(("POST", "/internal/v1/challenges")) == 1
+
+
+def test_missing_sms_retries_each_hour_across_restarts_until_delivered(tmp_path, monkeypatch):
+    from test_sms_login import CabinetServer, ForwarderServer, client
+
+    epoch = [instant().timestamp()]
+    monkeypatch.setattr("gippo_bot.cabinet.time.time", lambda: epoch[0])
+    server, router = CabinetServer(), ForwarderServer(epoch)
+    session = tmp_path / "session.json"
+    old = status(instant(day=13))
+    cache(tmp_path).run_scheduled(lambda: provider(old), now=lambda: instant(day=13))
+
+    def run(hour, *, second=0):
+        epoch[0] = instant(hour=hour, second=second).timestamp()
+        return cache(tmp_path).run_scheduled(
+            lambda: client(server, session, router),
+            now=lambda: datetime.fromtimestamp(epoch[0], UTC),
+            sleep=lambda seconds: epoch.__setitem__(0, epoch[0] + seconds),
+        ).outcome
+
+    for hour in range(8, 13):
+        assert run(hour) == "failed"
+        assert run(hour, second=30) == "skipped"
+        assert server.sms_requests == hour - 7
+        assert cache(tmp_path).read_status() == old
+
+    router.status = "received"
+    assert run(13) == "updated"
+    assert cache(tmp_path).read_status().monthly_purchases == Decimal("247.27")
+    assert run(14) == "skipped"
+    assert server.sms_requests == 6 and server.code_requests == 1
+    assert router.calls.count(("POST", "/internal/v1/challenges")) == 6
+
+
+@pytest.mark.parametrize("error", ["unconfirmed SMS", "rejected code"])
+def test_other_sms_failures_do_not_start_hourly_retries(tmp_path, monkeypatch, error):
+    from test_sms_login import CabinetServer, ForwarderServer, client
+
+    epoch = [instant().timestamp()]
+    monkeypatch.setattr("gippo_bot.cabinet.time.time", lambda: epoch[0])
+    server, router = CabinetServer(), ForwarderServer(epoch)
+    if error == "unconfirmed SMS":
+        server.timeout_on_sms = True
+    else:
+        router.status = "received"
+        server.step2_payload = {"reload": False}
+    saved = cache(tmp_path)
+    assert saved.run_scheduled(
+        lambda: client(server, tmp_path / "session.json", router),
+        now=lambda: datetime.fromtimestamp(epoch[0], UTC),
+        sleep=lambda seconds: epoch.__setitem__(0, epoch[0] + seconds),
+    ).outcome == "failed"
+    factory = Mock()
+    assert saved.run_scheduled(factory, now=lambda: instant(hour=9)).outcome == "skipped"
+    factory.assert_not_called()
+
+
+def test_sms_retry_honors_longer_cooldown_across_midnight(tmp_path, monkeypatch):
+    from test_sms_login import CabinetServer, ForwarderServer, client
+
+    epoch = [instant(hour=22).timestamp()]
+    monkeypatch.setattr("gippo_bot.cabinet.time.time", lambda: epoch[0])
+    server, router = CabinetServer(), ForwarderServer(epoch)
+    session = tmp_path / "session.json"
+
+    def run(at):
+        epoch[0] = at.timestamp()
+        return cache(tmp_path).run_scheduled(
+            lambda: client(server, session, router, cooldown_seconds=4200),
+            now=lambda: datetime.fromtimestamp(epoch[0], UTC),
+            sleep=lambda seconds: epoch.__setitem__(0, epoch[0] + seconds),
+        ).outcome
+
+    assert run(instant(hour=22)) == "failed"
+    assert run(instant(hour=23)) == "skipped"
+    assert server.sms_requests == 1
+    router.status = "received"
+    assert run(instant(day=15, hour=0)) == "updated"
+    assert server.sms_requests == 2
+    assert run(instant(day=15, hour=1)) == "skipped"
 
 
 def test_manual_code_after_original_deadline_cannot_extend_cycle(tmp_path) -> None:

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .cabinet import CabinetStatus, GippoClient, GippoError, GippoSmsRequired
+from .cabinet import CabinetStatus, GippoClient, GippoError, GippoLoginThrottled, GippoSmsRequired
 from .session import ProtectedSessionStore, SessionStorageError
 
 MINSK = ZoneInfo("Europe/Minsk")
@@ -74,8 +74,25 @@ class RefreshResult:
     deadline: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _Attempt:
+    slot: str
+    started_at: float
+    sms_retry: bool
+
+    def is_active(self, state: dict[str, Any]) -> bool:
+        return state["active"] == self.slot and (
+            state["slots"][self.slot].get("started_at") == self.started_at
+        )
+
+    @property
+    def next_hour(self) -> float:
+        local = datetime.fromtimestamp(self.started_at, MINSK)
+        return (local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)).timestamp()
+
+
 class StatusCache:
-    """Read atomic snapshots and reserve at most two refresh cycles per local day.
+    """Read atomic snapshots and reserve daily refreshes and conditional SMS retries.
 
     Readers never contact the cabinet and do not acquire the operation lock.
     Writers claim a slot before network I/O and hold that lock during each
@@ -117,20 +134,20 @@ class StatusCache:
         now: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> RefreshResult:
-        """Run one admitted fetch and only its existing SMS continuation.
+        """Run one admitted refresh or SMS retry and poll its challenge.
 
-        Duplicate, restarted, and out-of-window invocations never create a
-        client or call the provider. A failed attempt consumes its slot while
-        retaining the previous snapshot. SMS polling cannot initiate a login.
+        Duplicate and out-of-window invocations never create a client or call
+        the provider. SMS polling cannot initiate a login.
         """
 
         clock = now or utc_now
-        slot = self._claim(clock())
-        if slot is None:
+        attempt = self._claim(clock())
+        if attempt is None:
             return RefreshResult("skipped")
         try:
             with client_factory() as client:
-                result = self._perform(slot, client.fetch_status, clock)
+                action = client.retry_sms_login if attempt.sms_retry else client.fetch_status
+                result = self._perform(attempt, action, clock)
                 for _ in range(60):
                     if result.outcome != "waiting":
                         return result
@@ -140,20 +157,20 @@ class StatusCache:
                         break
                     sleep(min(5, remaining))
                     try:
-                        result = self._perform(slot, client.poll_sms_login, clock)
+                        result = self._perform(attempt, client.poll_sms_login, clock)
                     except CacheError:
                         # Manual confirmation may hold the cache/session lock.
                         # Reading the atomic state is safe while waiting for it;
                         # never retry a provider operation without the lock.
                         state = self._read()
-                        if state["active"] != slot:
+                        if not attempt.is_active(state):
                             return RefreshResult("skipped")
-                        if state["slots"][slot]["phase"] != "waiting":
+                        if state["slots"][attempt.slot]["phase"] != "waiting":
                             raise
-                self._fail(slot)
+                self._fail(attempt, keep_sms_retry=True)
                 return RefreshResult("failed")
         except Exception:
-            self._fail(slot)
+            self._fail(attempt)
             raise
 
     def submit_sms_code(
@@ -188,35 +205,54 @@ class StatusCache:
             self._finish(state, slot, status)
             return status
 
-    def _claim(self, now: datetime) -> str | None:
-        slot = scheduled_slot(now)
-        if slot is None:
+    def _claim(self, now: datetime) -> _Attempt | None:
+        if now.astimezone(MINSK).minute != 0:
             return None
+        slot = scheduled_slot(now)
+        if slot is None and not self._store.path.exists():
+            return None
+        started = now.timestamp()
         with self._operation():
             state = self._read()
             if slot in state["slots"]:
                 return None
+            latest = max(state["slots"], default=None)
+            retry_at = state["slots"].get(latest, {}).get("sms_retry_at")
+            if retry_at is not None and started < retry_at:
+                return None
+            if slot is None:
+                if retry_at is None:
+                    return None
+                slot = latest
+                assert slot is not None
             previous = state["active"]
             if previous:
-                state["slots"][previous]["phase"] = "failed"
+                cycle = state["slots"][previous]
+                if started < cycle["deadline"]:
+                    return None
+                cycle["phase"] = "failed"
+            if latest is not None:
+                state["slots"][latest].pop("sms_retry_at", None)
             state["slots"][slot] = {
                 "phase": "fetching",
-                "deadline": now.timestamp() + MAX_CYCLE_SECONDS,
+                "deadline": started + MAX_CYCLE_SECONDS,
+                "started_at": started,
             }
             state["active"] = slot
             self._store.write(state)
-            return slot
+            return _Attempt(slot, started, sms_retry=retry_at is not None)
 
     def _perform(
-        self, slot: str, action: Callable[[], CabinetStatus], clock: Callable[[], datetime]
+        self, attempt: _Attempt, action: Callable[[], CabinetStatus], clock: Callable[[], datetime]
     ) -> RefreshResult:
         with self._operation():
             state = self._read()
+            slot = attempt.slot
             cycle = state["slots"][slot]
-            if state["active"] != slot or cycle["phase"] not in {"fetching", "waiting"}:
+            if not attempt.is_active(state) or cycle["phase"] not in {"fetching", "waiting"}:
                 return RefreshResult("skipped")
             if clock().timestamp() >= cycle["deadline"]:
-                self._finish(state, slot, None)
+                self._finish(state, slot, None, keep_sms_retry=True)
                 return RefreshResult("failed")
             try:
                 status = action()
@@ -225,8 +261,18 @@ class StatusCache:
                 cycle["deadline"] = min(
                     cycle["deadline"], exc.expires_at, clock().timestamp() + 300
                 )
+                if exc.retryable:
+                    cycle["sms_retry_at"] = attempt.next_hour
+                else:
+                    cycle.pop("sms_retry_at", None)
                 self._store.write(state)
                 return RefreshResult("waiting", cycle["deadline"])
+            except GippoLoginThrottled as exc:
+                defer_retry = attempt.sms_retry and cycle["phase"] == "fetching"
+                if defer_retry:
+                    cycle["sms_retry_at"] = max(attempt.next_hour, exc.retry_at)
+                self._finish(state, slot, None, keep_sms_retry=defer_retry)
+                return RefreshResult("skipped" if defer_retry else "failed")
             except GippoError:
                 self._finish(state, slot, None)
                 return RefreshResult("failed")
@@ -236,8 +282,14 @@ class StatusCache:
             self._finish(state, slot, status)
             return RefreshResult("updated")
 
-    def _finish(self, state: dict[str, Any], slot: str, status: CabinetStatus | None) -> None:
-        state["slots"][slot]["phase"] = "completed" if status else "failed"
+    def _finish(
+        self, state: dict[str, Any], slot: str, status: CabinetStatus | None,
+        *, keep_sms_retry: bool = False,
+    ) -> None:
+        cycle = state["slots"][slot]
+        cycle["phase"] = "completed" if status else "failed"
+        if not keep_sms_retry:
+            cycle.pop("sms_retry_at", None)
         state["active"] = None
         if status:
             state["snapshot"] = {
@@ -249,11 +301,11 @@ class StatusCache:
             self._decode_status(state["snapshot"])
         self._store.write(state)
 
-    def _fail(self, slot: str) -> None:
+    def _fail(self, attempt: _Attempt, *, keep_sms_retry: bool = False) -> None:
         with self._operation():
             state = self._read()
-            if state["active"] == slot:
-                self._finish(state, slot, None)
+            if attempt.is_active(state):
+                self._finish(state, attempt.slot, None, keep_sms_retry=keep_sms_retry)
 
     @contextmanager
     def _operation(self):
@@ -291,6 +343,12 @@ class StatusCache:
                     or not 0 < cycle["deadline"] < 253402300799
                 ):
                     raise ValueError
+                for optional_time in ("started_at", "sms_retry_at"):
+                    if optional_time in cycle and (
+                        not isinstance(cycle[optional_time], (int, float))
+                        or not 0 < cycle[optional_time] < 253402300799
+                    ):
+                        raise ValueError
             self._decode_status(state["snapshot"])
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise CacheError(
