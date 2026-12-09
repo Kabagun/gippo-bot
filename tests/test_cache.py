@@ -375,6 +375,52 @@ def test_sms_retry_honors_longer_cooldown_across_midnight(tmp_path, monkeypatch)
     assert run(instant(day=15, hour=1)) == "skipped"
 
 
+@pytest.mark.parametrize("legacy_state", ["missed SMS", "submitted code", "different slot"])
+def test_hourly_retry_recovers_only_matching_legacy_sms(tmp_path, monkeypatch, legacy_state):
+    from test_sms_login import CabinetServer, ForwarderServer, client
+
+    from gippo_bot.config import CabinetSettings
+
+    epoch = [instant().timestamp()]
+    monkeypatch.setattr("gippo_bot.cabinet.time.time", lambda: epoch[0])
+    server, router = CabinetServer(), ForwarderServer(epoch)
+    settings = CabinetSettings(
+        login="+375291234567", session_path=tmp_path / "session.json",
+        sms_forwarder_token="consumer-token", cache_path=tmp_path / "cache.json",
+    )
+    session = settings.session_path
+
+    def run(hour):
+        epoch[0] = instant(hour=hour).timestamp()
+        return settings.status_cache().run_scheduled(
+            lambda: client(server, session, router),
+            now=lambda: datetime.fromtimestamp(epoch[0], UTC),
+            sleep=lambda seconds: epoch.__setitem__(0, epoch[0] + seconds),
+        ).outcome
+
+    assert run(8) == "failed"
+    stored_cache = json.loads(settings.cache_path.read_text())
+    stored_cache["slots"]["2026-10-14/08"] = {"phase": "failed", "deadline": epoch[0]}
+    settings.cache_path.write_text(json.dumps(stored_cache))
+    stored_session = json.loads(session.read_text())
+    pending = stored_session["pending"]
+    pending.pop("base_retry_at")
+    if legacy_state == "submitted code":
+        pending["submitted"] = ["a" * 64]
+    if legacy_state == "different slot":
+        pending["expires_at"] -= 86400
+    session.write_text(json.dumps(stored_session))
+
+    router.status = "received"
+    if legacy_state == "missed SMS":
+        assert run(10) == "updated"
+        assert server.sms_requests == 2 and server.code_requests == 1
+    else:
+        assert run(10) == "skipped"
+        assert server.sms_requests == 1
+    assert run(11) == "skipped"
+
+
 def test_manual_code_after_original_deadline_cannot_extend_cycle(tmp_path) -> None:
     clock = [instant()]
     saved = cache(tmp_path)

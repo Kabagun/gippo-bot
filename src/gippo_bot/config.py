@@ -151,7 +151,12 @@ class CabinetSettings:
     def status_cache(self) -> StatusCache:
         """Return an account-scoped cache without provider network access."""
 
-        return StatusCache(self.cache_path, cache_scope(self.login, self.base_url, self.auth_mode))
+        automatic_sms = self.auth_mode == "sms" and self.sms_forwarder_token
+        return StatusCache(
+            self.cache_path,
+            cache_scope(self.login, self.base_url, self.auth_mode),
+            sms_session_path=self.session_path if automatic_sms else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)

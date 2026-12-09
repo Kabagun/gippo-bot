@@ -99,9 +99,10 @@ class StatusCache:
     provider operation, so manual confirmation and timer polling cannot race.
     """
 
-    def __init__(self, path: Path, scope: str) -> None:
+    def __init__(self, path: Path, scope: str, *, sms_session_path: Path | None = None) -> None:
         self._store = ProtectedSessionStore(path)
         self._scope = scope
+        self._sms_session = ProtectedSessionStore(sms_session_path) if sms_session_path else None
 
     def read_status(self) -> CabinetStatus | None:
         """Return the last successful snapshot, even during a scheduled update."""
@@ -217,7 +218,7 @@ class StatusCache:
             if slot in state["slots"]:
                 return None
             latest = max(state["slots"], default=None)
-            retry_at = state["slots"].get(latest, {}).get("sms_retry_at")
+            retry_at = self._sms_retry_at(latest, state["slots"].get(latest, {}))
             if retry_at is not None and started < retry_at:
                 return None
             if slot is None:
@@ -241,6 +242,39 @@ class StatusCache:
             state["active"] = slot
             self._store.write(state)
             return _Attempt(slot, started, sms_retry=retry_at is not None)
+
+    def _sms_retry_at(self, slot: str | None, cycle: dict[str, Any]) -> float | None:
+        retry_at = cycle.get("sms_retry_at")
+        if (
+            retry_at is not None or not self._sms_session or slot is None
+            or "started_at" in cycle or cycle["phase"] not in {"waiting", "failed"}
+        ):
+            return retry_at
+
+        # Older refreshes saved the challenge in the session but never marked
+        # the cache slot for an hourly retry. Tie that challenge to this slot.
+        session = self._sms_session.read()
+        if (
+            not session or session.get("version") != 1 or session.get("scope") != self._scope
+            or session.get("authenticated") is not False
+        ):
+            return None
+        pending = session.get("pending")
+        if (
+            not isinstance(pending, dict) or pending.get("phase") != "waiting"
+            or not isinstance(pending.get("challenge_id"), str) or not pending["challenge_id"]
+            or pending.get("submitted") != []
+        ):
+            return None
+        day, hour = slot.split("/")
+        slot_at = datetime.fromisoformat(f"{day}T{hour}:00").replace(tzinfo=MINSK)
+        slot_start = slot_at.timestamp()
+        expires_at = pending.get("expires_at")
+        if not isinstance(expires_at, (int, float)) or not (
+            slot_start < expires_at <= slot_start + MAX_CYCLE_SECONDS + ADMISSION_SECONDS
+        ):
+            return None
+        return (slot_at + timedelta(hours=1)).timestamp()
 
     def _perform(
         self, attempt: _Attempt, action: Callable[[], CabinetStatus], clock: Callable[[], datetime]
